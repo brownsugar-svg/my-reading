@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "vendor": "node scripts/vendor-reader.cjs",
-    "test": "node tests/reader.test.cjs && node tests/reader-ocr.test.cjs"
+    "test": "node tests/reader.test.cjs && node tests/reader-ocr.test.cjs",
+    "test:pdf": "node tests/pdf-converter.test.cjs"
   },
   "dependencies": {
     "epubjs": "0.3.93",

@@ -4,11 +4,10 @@ const EbookReader = (() => {
   const escape = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const stamp = () => new Date().toLocaleDateString('sv-SE');
   const fail = error => { console.error(error); toast(error.message || '操作未完成，请重试'); };
-  const languages = 'chi_sim+eng';
   let active, notes=[], pdfDoc, epubBook, rendition, selected, renderToken=0, sessionTimer, stateTimer;
   let conversion=false, cancelConversion=false, interaction=Date.now(), lastTick=Date.now(), sessionQueue=Promise.resolve();
   let fontSize=Number(localStorage.getItem('qingye-reader-font')||20), theme=localStorage.getItem('qingye-reader-theme')||'paper';
-  let ocrWorker, ocrPromise;
+  let conversionController;
   const supported='.epub,.pdf,.txt,.docx,.fb2,.html,.htm,.md,.zip';
   const linked=e=>books.find(b=>b.id===e.bookId);
   const progress=e=>Math.round(Math.max(0,Math.min(1,e.state?.progress||0))*100);
@@ -34,7 +33,7 @@ const EbookReader = (() => {
     sessionQueue=sessionQueue.then(async()=>{const old=await ReaderDB.get('logs',id);await ReaderDB.put('logs',{id,ebookId,bookId,date,seconds:(old?.seconds||0)+seconds});const days=new Set(readingDays());days.add(date);localStorage.setItem('qingye-reading-days-v1',JSON.stringify([...days]));}).catch(fail);
   }
   async function dispose(){
-    tick();clearInterval(sessionTimer);clearTimeout(stateTimer);renderToken++;
+    if(conversion)cancelConvert();PDFOCR.stop();tick();clearInterval(sessionTimer);clearTimeout(stateTimer);renderToken++;
     if(active)await flushState().catch(fail);
     if(rendition){rendition.destroy();rendition=null;}if(epubBook){epubBook.destroy();epubBook=null;}
     if(pdfDoc){await pdfDoc.destroy().catch(()=>{});pdfDoc=null;}
@@ -157,17 +156,47 @@ const EbookReader = (() => {
   }
   function exportNotes(){if(!active)return;const body=`# ${fileTitle(active)} · 阅读笔记\n\n`+notes.map(n=>`## ${n.type==='epub'?'章节':'位置'} ${n.index+1}\n\n${n.quote?'> '+n.quote.replace(/\n/g,'\n> ')+'\n\n':''}${n.note||''}\n\n${n.createdAt.slice(0,10)}\n`).join('\n');download(new Blob([body],{type:'text/markdown;charset=utf-8'}),fileTitle(active)+'-阅读笔记.md');}
   function markRead(){const book=linked(active);if(!book)return;try{const next=books.map(b=>b.id===book.id?{...b,status:'read',date:stamp()}:b);localStorage.setItem(KEY,JSON.stringify(next));books=next;isDemo=false;saveState({progress:1}).then(flushState).catch(fail);toast('已标记读完，完成日期为今天');}catch(e){fail(e);}}
-  async function worker(onProgress){if(ocrWorker)return ocrWorker;if(ocrPromise)return ocrPromise;ocrPromise=(async()=>{await EbookFormats.script('vendor/reader/ocr/tesseract.min.js');const result=await Tesseract.createWorker(languages,1,{workerPath:new URL('vendor/reader/ocr/worker.min.js',location.href).href,corePath:new URL('vendor/reader/ocr/core/tesseract-core-lstm.wasm.js',location.href).href,langPath:new URL('vendor/reader/ocr/lang/',location.href).href,logger:m=>onProgress?.(`${m.status} ${Math.round((m.progress||0)*100)}%`)});ocrWorker=result;return result;})().catch(e=>{ocrPromise=null;throw e;});return ocrPromise;}
-  async function recognize(page,onProgress){const viewport=page.getViewport({scale:Math.min(2.2,1800/page.getViewport({scale:1}).width)}),canvas=document.createElement('canvas');canvas.width=Math.ceil(viewport.width);canvas.height=Math.ceil(viewport.height);await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;try{const w=await worker(onProgress);return (await w.recognize(canvas)).data.text.trim();}finally{canvas.width=1;canvas.height=1;}}
-  async function ocrPage(index){if(conversion)return;conversion=true;const button=$('#pdf-page-ocr');button.disabled=true;button.textContent='正在识别…';try{const text=await recognize(await pdfDoc.getPage(index+1),s=>{button.textContent=s;});if(!text)throw Error('未识别到文字，请检查页面清晰度。');active.pdfText=active.pdfText||{};active.pdfText[index]=text;await flushState();await display(index,{textMode:true});toast('识别完成，可在文字版划线');}finally{conversion=false;if($('#pdf-page-ocr')){$('#pdf-page-ocr').disabled=false;$('#pdf-page-ocr').textContent='识别本页文字';}}}
-  function openConvert(){if(!active)return;$('#convert-message').textContent=active.format==='pdf'?'文字 PDF 会提取原文；扫描页可勾选 OCR。复杂分栏、公式及表格需核对，转换不会保留原版排版。':'可导出阅读文字；EPUB 转换会重新排版。原文件始终保留。';$('#convert-ocr-label').hidden=active.format!=='pdf';$('#convert-first').value=1;$('#convert-last').value=active.pageCount;$('#convert-range').hidden=active.format!=='pdf';$('#convert-cancel').hidden=true;$('#convert-start').disabled=false;$('#ebook-convert-dialog').showModal();}
+  async function persistPDFCache(source){
+    const saved=await ReaderDB.get('ebooks',source.id);if(!saved)return;
+    const pdfText={...saved.pdfText,...source.pdfText},pdfOCR={...saved.pdfOCR,...source.pdfOCR};
+    await ReaderDB.put('ebooks',{...saved,pdfText,pdfOCR});
+  }
+  function cancelConvert(){cancelConversion=true;conversionController?.abort();PDFOCR.stop();if($('#convert-message'))$('#convert-message').textContent='正在保存已完成页面…';}
+  async function ocrPage(index){
+    if(conversion)return;conversion=true;conversionController=new AbortController();const source=active,button=$('#pdf-page-ocr');button.disabled=true;button.textContent='正在识别…';
+    try{const text=await PDFOCR.recognize(await pdfDoc.getPage(index+1),{language:'chi_sim',quality:'fast',signal:conversionController.signal,onProgress:p=>button.textContent=p.status+' '+Math.round((p.progress||0)*100)+'%'});if(!text)throw Error('未识别到文字。小字或模糊扫描件可在「转换／导出」选择清晰模式。');source.pdfText=source.pdfText||{};source.pdfOCR=source.pdfOCR||{};source.pdfText[index]=text;source.pdfOCR[index]={language:'chi_sim',quality:'fast',at:new Date().toISOString()};await persistPDFCache(source);if(active?.id===source.id)await display(index,{textMode:true});toast('识别结果已保存，以后无需重复识别');}
+    finally{conversion=false;conversionController=null;PDFOCR.releaseLater();if($('#pdf-page-ocr')){$('#pdf-page-ocr').disabled=false;$('#pdf-page-ocr').textContent='识别本页文字';}}
+  }
+  function openConvert(){
+    if(!active||conversion)return;const pdf=active.format==='pdf';
+    $('#convert-message').textContent=pdf?'有文字的页面直接提取；扫描页按需识别。已完成的页面自动保存，取消后也能续转。':'导出阅读文字或重新排版为 EPUB，原文件保留。';
+    $('#convert-ocr-label').hidden=!pdf;$('#convert-ocr-options').hidden=!pdf;$('#convert-range').hidden=!pdf;
+    $('#convert-first').value=1;$('#convert-last').value=active.pageCount;$('#convert-cancel').hidden=true;$('#convert-start').disabled=false;$('#convert-progress').value=0;$('#convert-progress-label').textContent='';$('#ebook-convert-dialog').showModal();
+  }
   async function convert(){
-    if(!active||conversion)return;const source=active;conversion=true;cancelConversion=false;$('#convert-start').disabled=true;$('#convert-cancel').hidden=false;const message=s=>$('#convert-message').textContent=s;const output=$('#convert-format').value;
-    try{let sections=[];
-      if(source.format==='pdf'){const first=Number($('#convert-first').value),last=Number($('#convert-last').value);if(!Number.isInteger(first)||!Number.isInteger(last)||first<1||last>source.pageCount||first>last)throw Error('请输入有效的起止页码。');for(let i=first-1;i<last;i++){if(cancelConversion)throw Error('已取消转换，原文件和已保存笔记不受影响。');message(`正在处理第 ${i+1} / ${last} 页…`);const page=await pdfDoc.getPage(i+1);let text=source.pdfText?.[i];if(!text){const content=await page.getTextContent();text=content.items.map(x=>x.str+(x.hasEOL?'\n':' ')).join('').trim();}if(text.replace(/\s/g,'').length<5&&$('#convert-ocr').checked)text=await recognize(page,s=>message(`第 ${i+1} 页 · ${s}`));if(!text)throw Error(`第 ${i+1} 页没有文字。请勾选扫描页 OCR 后重试，或缩小转换范围。`);sections.push({title:`第 ${i+1} 页`,text});}}
-      else if(source.format==='epub')sections=await EbookFormats.extractEPUB(source.file,message);else sections=source.sections;
-      if(cancelConversion)throw Error('已取消转换。');const blob=output==='epub'?await EbookFormats.makeEPUB(fileTitle(source),source.author,sections):new Blob([sections.map(s=>s.title+'\n\n'+s.text).join('\n\n')],{type:'text/plain;charset=utf-8'});download(blob,fileTitle(source)+'.'+output);message('转换完成，文件已下载。你也可以将转换后的 EPUB 再导入书库。');
-    }catch(e){message(e.message);fail(e);}finally{conversion=false;$('#convert-start').disabled=false;$('#convert-cancel').hidden=true;}
+    if(!active||conversion)return;const source=active,doc=pdfDoc;conversion=true;cancelConversion=false;conversionController=new AbortController();const signal=conversionController.signal;
+    $('#convert-start').disabled=true;$('#convert-cancel').hidden=false;const message=s=>$('#convert-message').textContent=s,output=$('#convert-format').value;
+    const inputs=[...$('#ebook-convert-dialog').querySelectorAll('input,select')];inputs.forEach(el=>el.disabled=true);
+    let lastPaint=0;
+    try{let sections=[],summary='';
+      if(source.format==='pdf'){
+        const first=Number($('#convert-first').value),last=Number($('#convert-last').value);if(!Number.isInteger(first)||!Number.isInteger(last)||first<1||last>source.pageCount||first>last)throw Error('请输入有效起止页码。');
+        const language=$('#convert-language').value,quality=$('#convert-quality').value,allowOCR=$('#convert-ocr').checked;
+        source.pdfText=source.pdfText||{};source.pdfOCR=source.pdfOCR||{};
+        const result=await PDFConversion.run({first:first-1,last:last-1,signal,concurrency:allowOCR?PDFConversion.concurrency():4,
+          getCached:i=>$('#convert-retry').checked?undefined:source.pdfText[i],
+          getText:async i=>{const page=await doc.getPage(i+1),content=await page.getTextContent();return content.items.map(x=>x.str+(x.hasEOL?'\n':' ')).join('').trim();},
+          recognize:allowOCR?async(i,slot,signal,onProgress)=>PDFOCR.recognize(await doc.getPage(i+1),{language,quality,slot,signal,onProgress}):null,
+          setCached:(i,entry)=>{source.pdfText[i]=entry.text;if(entry.kind==='ocr')source.pdfOCR[i]={language,quality,at:new Date().toISOString()};},
+          persist:()=>persistPDFCache(source),
+          onProgress:p=>{const now=Date.now();if(now-lastPaint<120&&p.completed!==p.total)return;lastPaint=now;$('#convert-progress').value=p.percent;$('#convert-progress-label').textContent='已完成 '+p.completed+' / '+p.total+' 页 · '+p.percent+'%';const eta=p.secondsRemaining===null?'正在准备':p.secondsRemaining<60?'约剩 '+p.secondsRemaining+' 秒':'约剩 '+Math.ceil(p.secondsRemaining/60)+' 分钟';message(p.status+' · 第 '+(p.index+1)+' 页'+(Number.isFinite(p.recognitionProgress)?' '+Math.round(p.recognitionProgress*100)+'%':'')+'\n'+eta+' · 复用 '+p.cached+' 页 · 文字提取 '+p.native+' 页 · 扫描识别 '+p.ocr+' 页');}
+        });
+        sections=result.sections;summary='（复用 '+result.cached+' 页，直接提取 '+result.native+' 页，识别 '+result.ocr+' 页）'+(result.missing?'\n有 '+result.missing+' 页未识别到文字，已在输出中标记，请核对原页。':'');
+      }else if(source.format==='epub')sections=await EbookFormats.extractEPUB(source.file,message);else sections=source.sections;
+      PDFConversion.check(signal);message('正在生成下载文件…');const blob=output==='epub'?await EbookFormats.makeEPUB(fileTitle(source),source.author,sections):new Blob([sections.map(s=>s.title+'\n\n'+s.text).join('\n\n')],{type:'text/plain;charset=utf-8'});
+      PDFConversion.check(signal);download(blob,fileTitle(source)+'.'+output);$('#convert-progress').value=100;$('#convert-progress-label').textContent='完成 · 100%';message('转换完成，文件已下载。'+summary);
+    }catch(e){message(e.name==='AbortError'?'已停止。完成页面已保存；再次转换会自动跳过已完成页面。':e.message);if(e.name!=='AbortError')fail(e);}
+    finally{conversion=false;conversionController=null;PDFOCR.releaseLater();inputs.forEach(el=>el.disabled=false);$('#convert-start').disabled=false;$('#convert-cancel').hidden=true;}
   }
   async function backup(){
     const records=await ReaderDB.all('ebooks');if(!records.length){toast('书库还是空的');return;}await EbookFormats.epub();const zip=new JSZip();const manifest={format:'qingye-library',version:1,exportedAt:new Date().toISOString(),ebooks:records.map(e=>{const {file,...rest}=e;return rest;}),books:books.filter(b=>records.some(e=>e.bookId===b.id)),notes:await ReaderDB.all('notes'),logs:await ReaderDB.all('logs')};zip.file('manifest.json',JSON.stringify(manifest));for(const e of records)zip.file('files/'+e.id,e.file);download(await zip.generateAsync({type:'blob',compression:'STORE'}),'青页-电子书与笔记备份-'+stamp()+'.zip');toast('书库、文件、进度和笔记已导出');
@@ -178,11 +207,11 @@ const EbookReader = (() => {
     return count;
   }
   function install(){
-    const container=document.createElement('div');container.innerHTML=`<dialog id="ebook-import-dialog"><form method="dialog" class="dialog-head"><h2>导入电子书</h2><button class="quiet">关闭 ✕</button></form><label>选择文件<input id="ebook-import-file" type="file" accept="${supported}" multiple></label><label>关联书单记录（单本导入时）<select id="ebook-associate"></select></label><p class="hint">支持 EPUB、PDF、TXT、DOCX、FB2、HTML、MD。MOBI／AZW3 请先用 Calibre 转成 EPUB；有 DRM 或密码的书需要先合法解除保护。</p><p id="ebook-import-message" role="status"></p><button class="primary" id="ebook-import-start">开始导入</button></dialog><dialog id="ebook-note-dialog"><form method="dialog" class="dialog-head"><h2>划线与笔记</h2><button class="quiet">关闭 ✕</button></form><blockquote id="note-quote"></blockquote><label>此刻的想法<textarea id="note-content" rows="5" placeholder="可留空，只保存划线"></textarea></label><div class="dialog-actions"><button id="note-delete" class="quiet danger">删除这条笔记</button><button id="note-save" class="primary">保存</button></div></dialog><dialog id="ebook-convert-dialog"><form method="dialog" class="dialog-head"><h2>转换与导出</h2><button class="quiet" id="convert-close">关闭 ✕</button></form><label>输出格式<select id="convert-format"><option value="txt">TXT 纯文字</option><option value="epub">EPUB 可调字号电子书</option></select></label><div class="form-row" id="convert-range"><label>起始页<input id="convert-first" type="number" min="1"></label><label>结束页<input id="convert-last" type="number" min="1"></label></div><label id="convert-ocr-label"><input id="convert-ocr" type="checkbox" checked> 对扫描页进行中英文 OCR（大文件建议分段转换）</label><p id="convert-message" role="status"></p><div class="dialog-actions"><button id="convert-cancel" class="quiet" hidden>取消转换</button><button id="convert-start" class="primary">开始转换并下载</button></div></dialog>`;document.body.append(container);
+    const container=document.createElement('div');container.innerHTML=`<dialog id="ebook-import-dialog"><form method="dialog" class="dialog-head"><h2>导入电子书</h2><button class="quiet">关闭 ✕</button></form><label>选择文件<input id="ebook-import-file" type="file" accept="${supported}" multiple></label><label>关联书单记录（单本导入时）<select id="ebook-associate"></select></label><p class="hint">支持 EPUB、PDF、TXT、DOCX、FB2、HTML、MD。MOBI／AZW3 请先用 Calibre 转成 EPUB；有 DRM 或密码的书需要先合法解除保护。</p><p id="ebook-import-message" role="status"></p><button class="primary" id="ebook-import-start">开始导入</button></dialog><dialog id="ebook-note-dialog"><form method="dialog" class="dialog-head"><h2>划线与笔记</h2><button class="quiet">关闭 ✕</button></form><blockquote id="note-quote"></blockquote><label>此刻的想法<textarea id="note-content" rows="5" placeholder="可留空，只保存划线"></textarea></label><div class="dialog-actions"><button id="note-delete" class="quiet danger">删除这条笔记</button><button id="note-save" class="primary">保存</button></div></dialog><dialog id="ebook-convert-dialog"><form method="dialog" class="dialog-head"><h2>转换与导出</h2><button class="quiet" id="convert-close">关闭 ✕</button></form><label>输出格式<select id="convert-format"><option value="txt">TXT 纯文字</option><option value="epub">EPUB 可调字号电子书</option></select></label><div class="form-row" id="convert-range"><label>起始页<input id="convert-first" type="number" min="1"></label><label>结束页<input id="convert-last" type="number" min="1"></label></div><label id="convert-ocr-label"><input id="convert-ocr" type="checkbox" checked> 对扫描页进行中英文 OCR（大文件建议分段转换）</label><div id="convert-ocr-options" class="form-row"><label>识别语言<select id="convert-language"><option value="chi_sim">简体中文</option><option value="eng">英文（更轻量）</option><option value="chi_sim+eng">中英混合</option></select></label><label>扫描识别模式<select id="convert-quality"><option value="fast">快速 · 清晰的普通书页</option><option value="clear">清晰 · 小字／模糊扫描</option></select></label></div><label><input type="checkbox" id="convert-retry" style="width:auto"> 重新处理已有结果（切换清晰模式时可选）</label><progress id="convert-progress" max="100" value="0" aria-label="转换进度"></progress><p id="convert-progress-label" class="muted" aria-live="polite"></p><p id="convert-message" role="status"></p><div class="dialog-actions"><button id="convert-cancel" class="quiet" hidden>取消转换</button><button id="convert-start" class="primary">开始转换并下载</button></div></dialog>`;document.body.append(container);
     $('#ebook-import-start').onclick=()=>{const files=[...$('#ebook-import-file').files];if(!files.length){toast('先选择电子书文件');return;}importSelected(files);};
     $('#note-save').onclick=()=>saveNote().catch(fail);$('#note-delete').onclick=async()=>{if(!selected?.id||!confirm('删除这条划线和笔记？'))return;try{const n=selected;await ReaderDB.remove('notes',n.id);notes=await ReaderDB.notes(active.id);if(n.type==='epub')rendition.annotations.remove(n.cfi,'highlight');else if(n.type!=='free')await display(active.state.index);$('#ebook-note-dialog').close();drawNotes();}catch(e){fail(e);}};
-    $('#convert-start').onclick=convert;$('#convert-cancel').onclick=()=>{cancelConversion=true;$('#convert-message').textContent='将在当前页处理完成后取消…';};
-    $('#ebook-convert-dialog').addEventListener('cancel',e=>{if(conversion){e.preventDefault();cancelConversion=true;}});$('#convert-close').onclick=e=>{if(conversion){e.preventDefault();cancelConversion=true;toast('已请求取消，请等待当前页处理结束');}};
+    $('#convert-start').onclick=convert;$('#convert-cancel').onclick=cancelConvert;
+    $('#ebook-convert-dialog').addEventListener('cancel',e=>{if(conversion){e.preventDefault();cancelConvert();}});$('#convert-close').onclick=e=>{if(conversion){e.preventDefault();cancelConversion=true;toast('已停止识别，正在保存已完成页面');}};
     document.addEventListener('pointerdown',()=>interaction=Date.now(),{passive:true});document.addEventListener('keydown',()=>interaction=Date.now());document.addEventListener('visibilitychange',tick);window.addEventListener('pagehide',()=>{tick();flushState().catch(()=>{});});
     document.addEventListener('click',async e=>{const target=e.target.closest('[data-ebook-open]');if(target)location.hash='#reader/'+target.dataset.ebookOpen;});
   }
@@ -191,5 +220,3 @@ const EbookReader = (() => {
   function readingDays(){try{const days=JSON.parse(localStorage.getItem('qingye-reading-days-v1')||'[]');return Array.isArray(days)?days.filter(d=>/^\d{4}-\d{2}-\d{2}$/.test(d)):[];}catch{return [];}}
   return {install,mount,dispose,bindShelf,backup,importSelected,display,captureSelection,openNote,saveNote,convert,library,readingDays};
 })();
-
-
