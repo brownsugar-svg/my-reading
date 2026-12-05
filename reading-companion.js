@@ -1,7 +1,7 @@
 /* Passage-linked private annotations and explicit external discussion links. */
 const ReadingCompanion = (() => {
   const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  let draft=null,context=null,collectionMode='annotations',collectionToken=0,filterBook='',filterText='';
+  let draft=null,context=null,collectionMode='annotations',collectionToken=0,filterBook='',filterText='',collectionBook='';
   const tones={green:'青绿',amber:'暖黄',blue:'雾蓝'};
   const messages=n=>Array.isArray(n.replies)?n.replies:(n.note?.trim()?[{id:'legacy-'+n.id,text:n.note,createdAt:n.createdAt||new Date().toISOString(),kind:'thought'}]:[]);
   function buildPrompt({title='',author='',location='',quote='',question='',intent='plot',spoilerFree=true}){
@@ -79,17 +79,40 @@ const ReadingCompanion = (() => {
     if(collectionMode==='whole'){const html=legacy(),index=html.indexOf('</section>')+10;return html.slice(0,index)+tabs+html.slice(index);}
     return heading('IN THE MARGINS','把想法，留在字里行间。','每一处划线，都是你和一本书的对话。')+tabs+`<div class="annotation-collection-tools"><input id="annotation-search" type="search" aria-label="搜索划线和想法" placeholder="搜索原文、想法、书名…" value="${esc(filterText)}"><select id="annotation-book-filter" aria-label="按书籍筛选"><option value="">全部书籍</option></select></div><div id="annotation-collection-list"><p class="empty">正在翻开你的划线…</p></div>`;
   }
+  function groupAnnotations(notes,ebooks){
+    const byId=new Map(ebooks.map(e=>[e.id,e])),groups=new Map();
+    for(const note of notes){
+      const ebook=byId.get(note.ebookId),book=books.find(b=>b.id===ebook?.bookId)||ebook||{title:'未关联书籍',author:''};
+      const key=ebook?.bookId?'book:'+ebook.bookId:'ebook:'+note.ebookId;
+      if(!groups.has(key))groups.set(key,{key,book,notes:[],latest:''});
+      const group=groups.get(key);group.notes.push(note);group.latest=[group.latest,note.updatedAt||note.createdAt||''].sort().at(-1);
+    }
+    return [...groups.values()].sort((a,b)=>b.latest.localeCompare(a.latest));
+  }
   async function bindCollection(){
     document.querySelectorAll('[data-review-mode]').forEach(el=>el.onclick=()=>{collectionMode=el.dataset.reviewMode;render();});
     if(!$('#annotation-collection-list'))return;const token=++collectionToken;
     try{const all=await ReaderDB.all('notes'),ebooks=await ReaderDB.all('ebooks');if(token!==collectionToken||!$('#annotation-collection-list'))return;
-      const byId=new Map(ebooks.map(e=>[e.id,e]));const info=e=>books.find(b=>b.id===e?.bookId)||e||{title:'未关联书籍',author:''};
-      const options=ebooks.filter(e=>all.some(n=>n.ebookId===e.id));$('#annotation-book-filter').innerHTML='<option value="">全部书籍</option>'+options.map(e=>`<option value="${esc(e.id)}" ${filterBook===e.id?'selected':''}>${esc(info(e).title)}</option>`).join('');
-      const draw=()=>{const q=filterText.toLowerCase().trim(),list=all.filter(n=>(!filterBook||n.ebookId===filterBook)&&[n.quote,n.note,info(byId.get(n.ebookId)).title].join(' ').toLowerCase().includes(q)).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
-        $('#annotation-collection-list').innerHTML=list.length?`<p class="annotation-result-count">${list.length} 处停留 · 仅你可见</p><div class="annotation-collection-grid">${list.map((n,i)=>{const e=byId.get(n.ebookId),b=info(e);return `<article class="annotation-collection-card" data-color="${esc(n.color||'green')}"><div class="annotation-card-book">${cover(b,i)}<div><h2>${esc(b.title)}</h2><p>${esc(b.author||'作者未填写')}</p><small>${esc((n.createdAt||'').slice(0,10))} · ${n.type==='epub'?'第 '+(n.index+1)+' 章':'位置 '+(n.index+1)}</small></div></div>${n.quote?`<button class="annotation-card-quote" data-collection-note="${esc(n.id)}">${esc(n.quote)}</button>`:''}${n.note?`<p class="annotation-card-thought">${esc(messages(n).at(-1)?.text||n.note)}</p>`:''}<div class="annotation-card-actions"><button class="quiet" data-collection-note="${esc(n.id)}">${messages(n).length?messages(n).length+' 条想法':'写想法'} ↗</button>${e?`<button class="quiet" data-collection-source="${esc(n.id)}">回到原文 →</button>`:''}</div></article>`;}).join('')}</div>`:'<section class="annotation-collection-empty"><span>“</span><h2>读到心动处，留下一笔。</h2><p>在电子书中选中文字，即可划线、写想法或发起讨论。</p><a class="primary" href="#library">去电子书库 →</a></section>';
-        document.querySelectorAll('[data-collection-note]').forEach(el=>el.onclick=()=>{const n=all.find(n=>n.id===el.dataset.collectionNote),e=byId.get(n.ebookId),b=info(e);openThread(n,{ebookId:n.ebookId,title:b.title,author:b.author||'',format:e?.format||'txt'});});
+      const byId=new Map(ebooks.map(e=>[e.id,e])),groups=groupAnnotations(all,ebooks);
+      if(collectionBook&&!groups.some(g=>g.key===collectionBook))collectionBook='';
+      if(filterBook&&!groups.some(g=>g.key===filterBook))filterBook='';
+      $('#annotation-book-filter').innerHTML='<option value="">全部书籍</option>'+groups.map(g=>`<option value="${esc(g.key)}" ${filterBook===g.key?'selected':''}>${esc(g.book.title)}</option>`).join('');
+      const draw=()=>{
+        const q=filterText.toLowerCase().trim(),matches=(n,g)=>[n.quote,n.note,...messages(n).map(m=>m.text),g.book.title,g.book.author].join(' ').toLowerCase().includes(q);
+        const visible=groups.filter(g=>!filterBook||g.key===filterBook).map(g=>({...g,matched:g.notes.filter(n=>matches(n,g))})).filter(g=>g.matched.length);
+        const selected=groups.find(g=>g.key===collectionBook);
+        const entries=selected?selected.notes.filter(n=>matches(n,selected)).sort((a,b)=>(b.createdAt||'').localeCompare(a.createdAt||'')):[];
+        const empty=all.length?'<p class="empty">没有找到匹配的划线或想法。</p>':'<section class="annotation-collection-empty"><span>“</span><h2>读到心动处，留下一笔。</h2><p>在电子书中选中文字，即可划线、写想法或发起讨论。</p><a class="primary" href="#library">去电子书库 →</a></section>';
+        const bookHeader=(g,i)=>`<div class="annotation-card-book">${cover(g.book,i)}<div><h2>${esc(g.book.title)}</h2><p>${esc(g.book.author||'作者未填写')}</p><small>${g.notes.length} 条划线 · ${g.notes.reduce((sum,n)=>sum+messages(n).length,0)} 条想法</small></div></div>`;
+        $('#annotation-collection-list').innerHTML=selected?
+          `<button class="quiet annotation-back" id="annotation-back">← 返回全部书籍</button><div class="annotation-book-heading">${bookHeader(selected,0)}</div><p class="annotation-result-count">${entries.length} 条记录 · 仅你可见</p><div class="annotation-entry-list">${entries.length?entries.map(n=>`<article class="annotation-collection-card" data-color="${esc(n.color||'green')}"><p class="annotation-result-count">${esc(locationLabel(n))} · ${esc((n.createdAt||'').slice(0,10))}</p>${n.quote?`<button class="annotation-card-quote" data-collection-note="${esc(n.id)}">${esc(n.quote)}</button>`:''}${n.note||messages(n).length?`<p class="annotation-card-thought">${esc(messages(n).at(-1)?.text||n.note)}</p>`:''}<div class="annotation-card-actions"><button class="quiet" data-collection-note="${esc(n.id)}">${messages(n).length?messages(n).length+' 条想法':'写想法'} ↗</button>${byId.has(n.ebookId)?`<button class="quiet" data-collection-source="${esc(n.id)}">回到原文 →</button>`:''}</div></article>`).join(''):empty}</div>`:
+          visible.length?`<p class="annotation-result-count">${visible.length} 本书 · 仅你可见</p><div class="annotation-collection-grid">${visible.map((g,i)=>`<button class="annotation-collection-card annotation-book-card" data-collection-book="${esc(g.key)}">${bookHeader(g,i)}<span class="annotation-book-open">查看划线与想法 →</span></button>`).join('')}</div>`:empty;
+        $('#annotation-back')?.addEventListener('click',()=>{collectionBook='';draw();});
+        document.querySelectorAll('[data-collection-book]').forEach(el=>el.onclick=()=>{collectionBook=el.dataset.collectionBook;draw();});
+        document.querySelectorAll('[data-collection-note]').forEach(el=>el.onclick=()=>{const n=all.find(n=>n.id===el.dataset.collectionNote),e=byId.get(n.ebookId),b=groups.find(g=>g.notes.some(note=>note.id===n.id)).book;openThread(n,{ebookId:n.ebookId,title:b.title,author:b.author||'',format:e?.format||'txt'});});
         document.querySelectorAll('[data-collection-source]').forEach(el=>el.onclick=()=>{const n=all.find(n=>n.id===el.dataset.collectionSource);EbookReader.pendingAnnotation=n;location.hash='#reader/'+n.ebookId;});
-      };$('#annotation-search').oninput=e=>{filterText=e.target.value;draw();};$('#annotation-book-filter').onchange=e=>{filterBook=e.target.value;draw();};draw();
+      };
+      $('#annotation-search').oninput=e=>{filterText=e.target.value;draw();};$('#annotation-book-filter').onchange=e=>{filterBook=e.target.value;collectionBook='';draw();};draw();
     }catch(e){if($('#annotation-collection-list'))$('#annotation-collection-list').innerHTML='<div class="empty">本地批注暂时无法打开，请允许网站保存数据后重试。</div>';}
   }
   function install(){
@@ -105,5 +128,5 @@ const ReadingCompanion = (() => {
     $('#annotation-thread').addEventListener('close',()=>{if(location.hash==='#reviews')render();});
     window.addEventListener('resize',hideToolbar);window.addEventListener('hashchange',hideToolbar);
   }
-  return {install,selection,hideToolbar,openThread,renderNotes,readerReady,reviewsPage,bindCollection,buildPrompt,chatURL,searchURL,messages};
+  return {install,selection,hideToolbar,openThread,renderNotes,readerReady,reviewsPage,bindCollection,groupAnnotations,buildPrompt,chatURL,searchURL,messages};
 })();
