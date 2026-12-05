@@ -1,0 +1,6 @@
+const fs=require('fs'),path=require('path'),vm=require('vm'),assert=require('assert/strict');
+const context={URL,Date,console};vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'..','reading-companion.js'),'utf8')+'\nglobalThis.moduleForTest=ReadingCompanion;',context);const api=context.moduleForTest;
+const prompt=api.buildPrompt({title:'未寄出的信',author:'林序',quote:'她把信收回口袋。',question:'她为什么沉默？',location:'第 2 章',spoilerFree:true});assert.ok(prompt.includes('《未寄出的信》'));assert.ok(prompt.includes('第 2 章'));assert.ok(prompt.includes('她为什么沉默'));assert.ok(prompt.includes('避免透露后续剧情'));assert.equal(new URL(api.chatURL(prompt)).searchParams.get('q'),prompt);assert.equal(new URL(api.chatURL(prompt)).hostname,'chatgpt.com');
+assert.equal(api.chatURL('长片段'.repeat(10000)),'https://chatgpt.com/');assert.equal(new URL(api.searchURL('javascript:alert(1)')).hostname,'www.bing.com');
+const old={id:'old',note:'更新前的想法',createdAt:'2026-11-01T00:00:00Z'};assert.equal(api.messages(old)[0].text,'更新前的想法');assert.equal(old.replies,undefined);const modern={note:'兼容字段',replies:[{id:'1',text:'第一条'},{id:'2',text:'第二条'}]};assert.equal(api.messages(modern).length,2);
+console.log('PASS: contextual ChatGPT prompts, spoiler control, safe external destinations, long-passage copy fallback and non-destructive legacy note compatibility.');
