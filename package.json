@@ -4,15 +4,14 @@
   "private": true,
   "scripts": {
     "vendor": "node scripts/vendor-reader.cjs",
-    "test": "node tests/reader.test.cjs && node tests/reader-ocr.test.cjs",
-    "test:pdf": "node tests/pdf-page-ocr.test.cjs"
+    "test": "node tests/reader.test.cjs",
+    "test:import": "node tests/reader-import.test.cjs"
   },
   "dependencies": {
     "epubjs": "0.3.93",
     "jszip": "3.10.1",
     "mammoth": "1.11.0",
-    "pdfjs-dist": "6.5.438",
-    "tesseract.js": "7.0.0"
+    "pdfjs-dist": "6.5.438"
   },
   "devDependencies": {
     "pdf-lib": "1.17.1",

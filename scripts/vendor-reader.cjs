@@ -5,7 +5,5 @@ copy('jszip','dist/jszip.min.js','jszip.min.js');copy('jszip','LICENSE.markdown'
 copy('epubjs','dist/epub.min.js','epub.min.js');copy('epubjs','license','EPUB-LICENSE');
 copy('mammoth','mammoth.browser.min.js','mammoth.browser.min.js');copy('mammoth','LICENSE','Mammoth-LICENSE');
 for(const dir of ['build','cmaps','standard_fonts','wasm'])copy('pdfjs-dist',dir,'pdf/'+dir);copy('pdfjs-dist','LICENSE','PDFjs-LICENSE');
-copy('tesseract.js','dist','ocr');copy('tesseract.js','LICENSE.md','Tesseract-LICENSE');
-copy('tesseract.js-core','','ocr/core');
 console.log('Reader browser dependencies copied locally.');
 
