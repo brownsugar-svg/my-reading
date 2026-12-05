@@ -11,3 +11,19 @@ Thumbs.db
 backups/
 # Retired importer contains account-specific links and is not part of the app
 douban-import.js
+
+# Local reader tooling and user files
+tests/tools/
+tests/output/
+*.epub
+*.pdf
+*.mobi
+*.azw3
+*.kfx
+*.docx
+*.fb2
+*电子书与笔记备份*.zip
+
+ebook-file-inventory.json
+*文件清单.txt
+scripts/reader-inventory.cjs
